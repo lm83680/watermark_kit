@@ -93,7 +93,14 @@ final class VideoWatermarkProcessor {
 
     let natural = videoTrack.naturalSize
     let t = videoTrack.preferredTransform
-    let display = CGSize(width: abs(natural.applying(t).width), height: abs(natural.applying(t).height))
+    // H.264 encoders require even dimensions. Camera recordings can contain
+    // odd dimensions (and preferredTransform can produce fractional values),
+    // which made AVAssetWriter fail on only some devices.
+    let transformed = CGSize(width: abs(natural.applying(t).width), height: abs(natural.applying(t).height))
+    let display = CGSize(width: Self.evenDimension(transformed.width), height: Self.evenDimension(transformed.height))
+    guard display.width >= 2, display.height >= 2 else {
+      throw NSError(domain: "wm", code: -6, userInfo: [NSLocalizedDescriptionKey: "Invalid video dimensions"])
+    }
 
     // Prepare overlay source (static or animated)
     let overlaySource: OverlaySource? = try Self.prepareOverlaySource(request: request, plugin: plugin, baseWidth: display.width, baseHeight: display.height)
@@ -110,12 +117,17 @@ final class VideoWatermarkProcessor {
     // Video writer input
     let codec: AVVideoCodecType = (request.codec == .hevc) ? .hevc : .h264
     let defaultBitrate = Int64(Self.estimateBitrate(width: Int(display.width), height: Int(display.height), fps: Float(videoTrack.nominalFrameRate)))
-    let bitrate64: Int64 = request.bitrateBps ?? defaultBitrate
+    // Keep the requested value within encoder-safe bounds. Very high values
+    // are rejected by older hardware encoders with a generic encode error.
+    let maxBitrate = Int64(max(500_000, Int(display.width * display.height * 0.35 * 30.0)))
+    let bitrate64: Int64 = min(max(500_000, request.bitrateBps ?? defaultBitrate), maxBitrate)
     var compression: [String: Any] = [
       AVVideoAverageBitRateKey: NSNumber(value: bitrate64),
     ]
     if codec == .h264 {
-      compression[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel
+      // Baseline is supported by every iOS hardware encoder, including older
+      // devices that reject High profile for camera recordings.
+      compression[AVVideoProfileLevelKey] = AVVideoProfileLevelH264BaselineAutoLevel
     }
     let videoSettings: [String: Any] = [
       AVVideoCodecKey: codec,
@@ -230,7 +242,10 @@ final class VideoWatermarkProcessor {
               output = base
             }
             ciContext.render(output, to: dst, bounds: CGRect(x: 0, y: 0, width: display.width, height: display.height), colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
-            _ = adaptor.append(dst, withPresentationTime: pts)
+            guard adaptor.append(dst, withPresentationTime: pts) else {
+              let message = writer.error?.localizedDescription ?? "Failed to append video frame"
+              throw NSError(domain: "wm", code: -11, userInfo: [NSLocalizedDescriptionKey: message])
+            }
           }
 
           // Progress
@@ -325,6 +340,11 @@ final class VideoWatermarkProcessor {
     return max(500_000, Int(br))
   }
 
+  private static func evenDimension(_ value: CGFloat) -> CGFloat {
+    let rounded = max(2, Int(value.rounded(.down)))
+    return CGFloat(rounded.isMultiple(of: 2) ? rounded : rounded - 1)
+  }
+
   // 获取音频轨基础信息（采样率/声道），为 AAC 重编码提供参数
   private static func audioFormatInfo(from track: AVAssetTrack) -> (Double, Int) {
     guard let anyDesc = track.formatDescriptions.first else { return (44_100.0, 2) }
@@ -333,8 +353,11 @@ final class VideoWatermarkProcessor {
           let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee else {
       return (44_100.0, 2)
     }
-    let rate = asbd.mSampleRate > 0 ? asbd.mSampleRate : 44_100.0
-    let ch = Int(max(1, asbd.mChannelsPerFrame))
+    // AAC hardware encoders have reliable support for these sample rates and
+    // one/two channels. Normalize unusual camera formats (8 kHz, 6 channels).
+    let sourceRate = asbd.mSampleRate > 0 ? asbd.mSampleRate : 44_100.0
+    let rate = (sourceRate >= 46_000 && sourceRate <= 50_000) ? 48_000.0 : 44_100.0
+    let ch = min(2, max(1, Int(asbd.mChannelsPerFrame)))
     return (rate, ch)
   }
 
