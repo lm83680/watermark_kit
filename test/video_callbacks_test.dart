@@ -155,7 +155,9 @@ void main() {
       expect(task, isNotNull);
 
       Object? error;
-      task!.done.catchError((e) => error = e);
+      task!.done.then<void>((_) {}, onError: (Object e, StackTrace stack) {
+        error = e;
+      });
 
       // 触发 watchdog 超时
       async.elapse(const Duration(seconds: 15));

@@ -62,11 +62,39 @@ internal class VideoWatermarkProcessor(private val appContext: Context) {
 
   fun cancel(taskId: String) { tasks[taskId]?.cancelled = true }
 
+  // Release native objects even when EGL, a codec, or the muxer throws.
+  private class NativeResources {
+    private val releases = LinkedHashMap<Any, () -> Unit>()
+
+    fun <T : Any> own(value: T, release: T.() -> Unit): T {
+      releases[value] = { value.release() }
+      return value
+    }
+
+    fun release(value: Any) { releases.remove(value)?.invoke() }
+
+    fun close() {
+      for (release in releases.values.toList().asReversed()) {
+        try { release() } catch (_: Throwable) {}
+      }
+      releases.clear()
+    }
+  }
+
   private fun process(task: Task, callbacks: WatermarkCallbacks, onCompleted: (ComposeVideoResult) -> Unit) {
+    val resources = NativeResources()
+    try {
+      processSurface(task, callbacks, onCompleted, resources)
+    } finally {
+      resources.close()
+    }
+  }
+
+  private fun processSurface(task: Task, callbacks: WatermarkCallbacks, onCompleted: (ComposeVideoResult) -> Unit, resources: NativeResources) {
     val req = task.req
     val taskId = req.taskId!!
 
-    val extractor = MediaExtractor()
+    val extractor = resources.own(MediaExtractor()) { release() }
     extractor.setDataSource(req.inputVideoPath)
     val (videoTrack, audioTrack) = selectTracks(extractor)
     if (videoTrack < 0) throw IllegalArgumentException("No video track")
@@ -98,22 +126,23 @@ internal class VideoWatermarkProcessor(private val appContext: Context) {
     var encW = encWH.first
     var encH = encWH.second
     val fpsGuess = guessFps(vFmt)
-    val videoCodec = when (req.codec) {
+    var videoCodec = when (req.codec) {
       VideoCodec.HEVC -> "video/hevc"
       else -> "video/avc"
     }
     var bitrate = (req.bitrateBps?.toInt() ?: estimateBitrate(encW, encH, fpsGuess))
     if (!isCodecAvailable(videoCodec)) {
       if (req.codec == VideoCodec.HEVC && isCodecAvailable("video/avc")) {
-        // fallback to AVC
+        WMLog.w("HEVC unavailable; using AVC")
+        videoCodec = "video/avc"
       } else {
         throw RuntimeException("device_not_supported: $videoCodec")
       }
     }
 
-    val muxer = MediaMuxer(task.outPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+    val muxer = resources.own(MediaMuxer(task.outPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)) { release() }
     // Add audio track if present
-    val audioExtractor = MediaExtractor()
+    val audioExtractor = resources.own(MediaExtractor()) { release() }
     var audioTrackIndexMuxer = -1
     if (audioTrack >= 0) {
       audioExtractor.setDataSource(req.inputVideoPath)
@@ -141,33 +170,29 @@ internal class VideoWatermarkProcessor(private val appContext: Context) {
         setInteger(MediaFormat.KEY_BIT_RATE, br)
         setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
         setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-        try { setInteger("profile", MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline) } catch (_: Throwable) {}
-        try { setInteger("level", MediaCodecInfo.CodecProfileLevel.AVCLevel31) } catch (_: Throwable) {}
       }
-      val enc = createEncoderPreferSoftware(videoCodec) ?: MediaCodec.createEncoderByType(videoCodec)
       try {
-        enc.configure(encFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        encoder = enc
+        encoder = resources.own(createConfiguredEncoder(videoCodec, encFmt)) { release() }
         encW = w
         encH = h
         bitrate = br
         break
       } catch (t: Throwable) {
         lastErr = t
-        try { enc.release() } catch (_: Throwable) {}
       }
     }
     val encoderConfigured = encoder != null
     if (!encoderConfigured) throw lastErr ?: RuntimeException("Encoder configure failed")
-    WMLog.d("Encode cfg: $videoCodec ${encW}x${encH} fps=${fpsGuess} br=${bitrate}")
-    val inputSurface = encoder.createInputSurface()
+    Log.i("WM", "Using encoder=${encoder.name} mime=$videoCodec ${encW}x${encH} fps=$targetFps br=$bitrate")
+    val inputSurface = resources.own(encoder.createInputSurface()) { release() }
     encoder.start()
 
     // GL
-    val gl = GlRenderer()
+    val gl = resources.own(GlRenderer()) { release() }
     gl.init()
     gl.setEncoderSurface(inputSurface)
     gl.makeCurrent()
+    gl.setDecoderDefaultBufferSize(srcW, srcH)
 
     // Overlay (static or animated)
     val overlay = prepareOverlay(gl, req, encW, encH)
@@ -182,20 +207,24 @@ internal class VideoWatermarkProcessor(private val appContext: Context) {
         try { vFmt.setString(MediaFormat.KEY_MIME, decoderMime) } catch (_: Throwable) {}
       }
     }
-    val decoder = createDecoderPreferSoftware(decoderMime) ?: run {
-      if (decoderMime != "video/avc") createDecoderPreferSoftware("video/avc") else null
-    } ?: throw RuntimeException("No suitable decoder for $decoderMime")
-    WMLog.d("Using decoder name=${decoder.name} mime=$decoderMime")
-    var useSurfacePath = true
+    var configuredDecoder: MediaCodec? = null
     try {
-      decoder.configure(vFmt, gl.getDecoderSurface(), null, 0)
-      decoder.start()
-      useSurfacePath = true
+      configuredDecoder = resources.own(createConfiguredDecoder(decoderMime, vFmt, gl.getDecoderSurface())) { release() }
+      configuredDecoder.start()
     } catch (t: Throwable) {
-      WMLog.w("Surface decoder configure failed: ${t.message}")
-      useSurfacePath = false
-      try { decoder.release() } catch (_: Throwable) {}
+      WMLog.w("Surface decoder failed: ${t.message}; trying ByteBuffer decode")
+      configuredDecoder?.let { resources.release(it) }
+      encoder.stop(); resources.release(encoder)
+      resources.release(inputSurface)
+      resources.release(extractor)
+      if (overlay is OverlaySource.Animated) overlay.animator.recycle()
+      gl.release()
+      gl.init()
+      processByteBuffer(task, callbacks, onCompleted, muxer, audioExtractor, audioTrackIndexMuxer, gl, encW, encH, rotation, videoCodec, bitrate, fpsGuess, resources)
+      return
     }
+    val decoder = configuredDecoder
+    Log.i("WM", "Using decoder=${decoder.name} mime=$decoderMime")
 
     var videoTrackIndexMuxer = -1
     var muxerStarted = false
@@ -203,7 +232,6 @@ internal class VideoWatermarkProcessor(private val appContext: Context) {
     var encoderFrames = 0
     val surfaceStartMs = SystemClock.elapsedRealtime()
 
-    val startUs = 0L
     var durationUs = extractor.getSampleTimeDurationUs(videoTrack)
     if (durationUs <= 0) durationUs = 1_000_000L
 
@@ -216,10 +244,11 @@ internal class VideoWatermarkProcessor(private val appContext: Context) {
     extractor.unselectAll()
     extractor.selectTrack(videoTrack)
 
-    if (useSurfacePath) while (!task.cancelled && !sawOutputEOS) {
+    while (!task.cancelled && !sawOutputEOS) {
       // Feed decoder input
       if (!sawInputEOS) {
-        val inIndex = decoder.dequeueInputBuffer(10_000)
+        // Never wait for an input buffer while decoded/encoded output needs draining.
+        val inIndex = decoder.dequeueInputBuffer(0)
         if (inIndex >= 0) {
           val buf = decoder.getInputBuffer(inIndex)!!
           val sampleSize = extractor.readSampleData(buf, 0)
@@ -255,20 +284,8 @@ internal class VideoWatermarkProcessor(private val appContext: Context) {
         }
         outIndex >= 0 -> {
           val isDecEOS = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-          val render = info.size > 0 && !isDecEOS
+          val render = info.size > 0
           decoder.releaseOutputBuffer(outIndex, render)
-          if (isDecEOS) {
-            // Decoder signaled EOS: propagate to encoder so it can emit EOS
-            if (!signaledEncoderEOS) {
-              try {
-                WMLog.d("Decoder EOS reached, signaling encoder EOS")
-                encoder.signalEndOfInputStream()
-                signaledEncoderEOS = true
-              } catch (t: Throwable) {
-                WMLog.w("signalEndOfInputStream failed: ${t.message}")
-              }
-            }
-          }
           if (render) {
             val stMatrix = gl.updateDecoderTexImage()
             // Draw into encoder surface
@@ -284,12 +301,12 @@ internal class VideoWatermarkProcessor(private val appContext: Context) {
             gl.setPresentationTime(info.presentationTimeUs * 1000)
             renderedFrames++
 
-            // Start muxer once encoder has output format
-            if (!muxerStarted && videoTrackIndexMuxer == -1) {
-              // allow encoder to produce format
-            }
-
             gl.swapBuffers()
+          }
+          // A decoder can attach EOS to its final non-empty frame.
+          if (isDecEOS && !signaledEncoderEOS) {
+            encoder.signalEndOfInputStream()
+            signaledEncoderEOS = true
           }
         }
       }
@@ -301,15 +318,12 @@ internal class VideoWatermarkProcessor(private val appContext: Context) {
         when {
           eIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> encOut = false
           eIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+            Log.i("WM", "Encoder output started: ${encoder.name}, rendered=$renderedFrames, elapsedMs=${SystemClock.elapsedRealtime() - surfaceStartMs}")
             val newFmt = encoder.outputFormat
             videoTrackIndexMuxer = muxer.addTrack(newFmt)
             if (!muxerStarted) {
               muxer.start()
               muxerStarted = true
-              // Start copying audio (best-effort) in background
-              if (audioTrackIndexMuxer >= 0) {
-                copyAudioAsync(audioExtractor, muxer, audioTrackIndexMuxer)
-              }
             }
           }
           eIndex >= 0 -> {
@@ -340,24 +354,20 @@ internal class VideoWatermarkProcessor(private val appContext: Context) {
       if (!muxerStarted && (renderedFrames >= 60 || elapsed > 3000) && encoderFrames == 0 && !signaledEncoderEOS) {
         WMLog.w("Surface path stalled (rendered=$renderedFrames, encoded=$encoderFrames). Falling back to ByteBuffer decode.")
         if (overlay is OverlaySource.Animated) overlay.animator.recycle()
-        try { decoder.stop(); decoder.release() } catch (_: Throwable) {}
-        try { encoder.stop(); encoder.release() } catch (_: Throwable) {}
+        try { decoder.stop() } finally { resources.release(decoder) }
+        try { encoder.stop() } finally { resources.release(encoder) }
+        resources.release(inputSurface)
+        resources.release(extractor)
+        gl.release()
+        gl.init()
         // Use same muxer (not started yet) and audioExtractor
-        // Reuse existing gl
-        processByteBuffer(req, callbacks, muxer, audioExtractor, audioTrackIndexMuxer, gl, encW, encH, rotation, videoCodec, bitrate, fpsGuess)
+        processByteBuffer(task, callbacks, onCompleted, muxer, audioExtractor, audioTrackIndexMuxer, gl, encW, encH, rotation, videoCodec, bitrate, fpsGuess, resources)
         return
       }
     }
 
-    if (!useSurfacePath && !task.cancelled) {
-      // Fallback: ByteBuffer decode path
-      processByteBuffer(req, callbacks, muxer, audioExtractor, audioTrackIndexMuxer, gl, encW, encH, rotation, videoCodec, bitrate, fpsGuess)
-      // processByteBuffer handles muxer.stop/release etc.
-      return
-    }
-
     // finalize
-    decoder.stop(); decoder.release()
+    decoder.stop(); resources.release(decoder)
     if (!signaledEncoderEOS) {
       try {
         WMLog.d("Final signaling encoder EOS")
@@ -383,13 +393,18 @@ internal class VideoWatermarkProcessor(private val appContext: Context) {
         }
       }
     }
-    encoder.stop(); encoder.release()
-    if (muxerStarted) muxer.stop()
-    muxer.release()
-    audioExtractor.release()
-    extractor.release()
+    encoder.stop(); resources.release(encoder)
+    if (muxerStarted) {
+      if (!task.cancelled && audioTrackIndexMuxer >= 0) copyAudio(audioExtractor, muxer, audioTrackIndexMuxer)
+      muxer.stop()
+    }
+    resources.release(muxer)
+    resources.release(audioExtractor)
+    resources.release(extractor)
     if (overlay is OverlaySource.Animated) overlay.animator.recycle()
-    gl.release()
+    resources.release(gl)
+    resources.release(inputSurface)
+    Log.i("WM", "Video complete: encoderFrames=$encoderFrames renderedFrames=$renderedFrames elapsedMs=${SystemClock.elapsedRealtime() - surfaceStartMs}")
 
     if (task.cancelled) {
       File(task.outPath).delete()
@@ -397,14 +412,15 @@ internal class VideoWatermarkProcessor(private val appContext: Context) {
       return
     }
 
-    val res = ComposeVideoResult(taskId, task.outPath, encW.toLong(), encH.toLong(), max(1, (durationUs / 1000).toInt()).toLong(), req.codec)
+    val res = ComposeVideoResult(taskId, task.outPath, encW.toLong(), encH.toLong(), max(1, (durationUs / 1000).toInt()).toLong(), if (videoCodec == "video/hevc") VideoCodec.HEVC else VideoCodec.H264)
     safeCompleted(callbacks, res)
     onCompleted(res)
   }
 
   private fun processByteBuffer(
-    req: ComposeVideoRequest,
+    task: Task,
     callbacks: WatermarkCallbacks,
+    onCompleted: (ComposeVideoResult) -> Unit,
     muxer: MediaMuxer,
     audioExtractor: MediaExtractor,
     audioTrackIndexMuxer: Int,
@@ -414,9 +430,11 @@ internal class VideoWatermarkProcessor(private val appContext: Context) {
     rotation: Int,
     videoCodec: String,
     bitrate: Int,
-    fpsGuess: Double
+    fpsGuess: Double,
+    resources: NativeResources
   ) {
-    val extractor = MediaExtractor()
+    val req = task.req
+    val extractor = resources.own(MediaExtractor()) { release() }
     extractor.setDataSource(req.inputVideoPath)
     val (videoTrack, audioTrack) = selectTracks(extractor)
     extractor.selectTrack(videoTrack)
@@ -426,22 +444,18 @@ internal class VideoWatermarkProcessor(private val appContext: Context) {
     fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
     if (vFmt.containsKey("csd-0")) fmt.setByteBuffer("csd-0", vFmt.getByteBuffer("csd-0"))
     if (vFmt.containsKey("csd-1")) fmt.setByteBuffer("csd-1", vFmt.getByteBuffer("csd-1"))
-    val decoder = createDecoderPreferSoftware(fmt.getString(MediaFormat.KEY_MIME)!!) ?: throw RuntimeException("No decoder for ByteBuffer path")
-    decoder.configure(fmt, null, null, 0)
+    val decoder = resources.own(createConfiguredDecoder(fmt.getString(MediaFormat.KEY_MIME)!!, fmt, null)) { release() }
     decoder.start()
 
     // Recreate encoder for safety
-    val encoder = createEncoderPreferSoftware(videoCodec) ?: MediaCodec.createEncoderByType(videoCodec)
     val encFmt = MediaFormat.createVideoFormat(videoCodec, encW, encH).apply {
       setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
       setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
       setInteger(MediaFormat.KEY_FRAME_RATE, max(1, fpsGuess.toInt()))
       setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-      try { setInteger("profile", MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline) } catch (_: Throwable) {}
-      try { setInteger("level", MediaCodecInfo.CodecProfileLevel.AVCLevel31) } catch (_: Throwable) {}
     }
-    encoder.configure(encFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-    val inputSurface = encoder.createInputSurface()
+    val encoder = resources.own(createConfiguredEncoder(videoCodec, encFmt)) { release() }
+    val inputSurface = resources.own(encoder.createInputSurface()) { release() }
     encoder.start()
     gl.setEncoderSurface(inputSurface)
     gl.makeCurrent()
@@ -457,9 +471,9 @@ internal class VideoWatermarkProcessor(private val appContext: Context) {
     // Precompute overlay for output size
     val overlay = prepareOverlay(gl, req, encW, encH)
 
-    while (!sawOutputEOS) {
+    while (!task.cancelled && !sawOutputEOS) {
       if (!sawInputEOS) {
-        val inIndex = decoder.dequeueInputBuffer(10_000)
+        val inIndex = decoder.dequeueInputBuffer(0)
         if (inIndex >= 0) {
           val buf = decoder.getInputBuffer(inIndex)!!
           val size = extractor.readSampleData(buf, 0)
@@ -480,7 +494,7 @@ internal class VideoWatermarkProcessor(private val appContext: Context) {
         outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {}
         outIndex >= 0 -> {
           val isDecEOS = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-          val render = info.size > 0 && !isDecEOS
+          val render = info.size > 0
           val image = decoder.getOutputImage(outIndex)
           if (render && image != null) {
             val yPlane = image.planes[0]
@@ -527,7 +541,6 @@ internal class VideoWatermarkProcessor(private val appContext: Context) {
                 if (!muxerStarted) {
                   muxer.start()
                   muxerStarted = true
-                  if (audioTrackIndexMuxer >= 0) copyAudioAsync(audioExtractor, muxer, audioTrackIndexMuxer)
                 }
               }
               ei >= 0 -> {
@@ -546,7 +559,7 @@ internal class VideoWatermarkProcessor(private val appContext: Context) {
       }
     }
 
-    decoder.stop(); decoder.release()
+    decoder.stop(); resources.release(decoder)
     if (!signaledEncoderEOS) {
       try {
         WMLog.d("[BB] Final signaling encoder EOS")
@@ -556,12 +569,27 @@ internal class VideoWatermarkProcessor(private val appContext: Context) {
         WMLog.w("[BB] signalEndOfInputStream at finalize failed: ${t.message}")
       }
     }
-    encoder.stop(); encoder.release()
-    muxer.stop(); muxer.release()
+    encoder.stop(); resources.release(encoder)
+    if (muxerStarted) {
+      if (!task.cancelled && audioTrackIndexMuxer >= 0) copyAudio(audioExtractor, muxer, audioTrackIndexMuxer)
+      muxer.stop()
+    }
+    resources.release(muxer)
+    resources.release(audioExtractor)
+    resources.release(extractor)
     if (overlay is OverlaySource.Animated) overlay.animator.recycle()
+    resources.release(gl)
+    resources.release(inputSurface)
 
-    val res = ComposeVideoResult(req.taskId!!, req.outputVideoPath ?: "", encW.toLong(), encH.toLong(), max(1, (durationUs / 1000).toInt()).toLong(), req.codec)
+    if (task.cancelled) {
+      File(task.outPath).delete()
+      safeError(callbacks, req.taskId!!, "cancelled", "Cancelled")
+      return
+    }
+
+    val res = ComposeVideoResult(req.taskId!!, task.outPath, encW.toLong(), encH.toLong(), max(1, (durationUs / 1000).toInt()).toLong(), if (videoCodec == "video/hevc") VideoCodec.HEVC else VideoCodec.H264)
     safeCompleted(callbacks, res)
+    onCompleted(res)
   }
 
   private fun packTight(src: java.nio.ByteBuffer, width: Int, height: Int, rowStride: Int, pixelStride: Int): java.nio.ByteBuffer {
@@ -703,44 +731,40 @@ internal class VideoWatermarkProcessor(private val appContext: Context) {
     return list.codecInfos.any { !it.isEncoder && it.supportedTypes.any { t -> t.equals(mime, ignoreCase = true) } }
   }
 
-  private fun createDecoderPreferSoftware(mime: String): MediaCodec? {
-    val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-    val candidates = list.codecInfos.filter { !it.isEncoder && it.supportedTypes.any { t -> t.equals(mime, ignoreCase = true) } }
-    val sorted = candidates.sortedBy { namePreferenceScore(it.name) }
-    for (ci in sorted) {
-      try {
-        WMLog.d("Trying decoder ${ci.name} for $mime")
-        return MediaCodec.createByCodecName(ci.name)
-      } catch (t: Throwable) {
-        WMLog.w("Decoder ${ci.name} failed to create: ${t.message}")
+  private fun codecCandidates(mime: String, encoder: Boolean): List<MediaCodecInfo> =
+    MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter {
+      it.isEncoder == encoder && it.supportedTypes.any { type -> type.equals(mime, ignoreCase = true) }
+    }.sortedBy {
+      if (android.os.Build.VERSION.SDK_INT >= 29) {
+        if (it.isHardwareAccelerated) 0 else if (it.isSoftwareOnly) 2 else 1
+      } else {
+        val name = it.name.lowercase()
+        if (name.startsWith("omx.google.") || name.startsWith("c2.android.") || name.contains(".sw.")) 2 else 0
       }
     }
-    return null
-  }
 
-  private fun namePreferenceScore(name: String): Int {
-    val n = name.lowercase()
-    return when {
-      n.contains("google") -> 0
-      n.startsWith("c2.android") -> 1
-      n.startsWith("omx.google") -> 0
-      else -> 10
-    }
-  }
+  private fun createConfiguredEncoder(mime: String, format: MediaFormat): MediaCodec =
+    createConfiguredCodec(mime, format, null, true)
 
-  private fun createEncoderPreferSoftware(mime: String): MediaCodec? {
-    val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-    val candidates = list.codecInfos.filter { it.isEncoder && it.supportedTypes.any { t -> t.equals(mime, ignoreCase = true) } }
-    val sorted = candidates.sortedBy { namePreferenceScore(it.name) }
-    for (ci in sorted) {
+  private fun createConfiguredDecoder(mime: String, format: MediaFormat, surface: Surface?): MediaCodec =
+    createConfiguredCodec(mime, format, surface, false)
+
+  private fun createConfiguredCodec(mime: String, format: MediaFormat, surface: Surface?, encoder: Boolean): MediaCodec {
+    var lastError: Throwable? = null
+    for (candidate in codecCandidates(mime, encoder)) {
+      if (encoder && !candidate.getCapabilitiesForType(mime).colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)) continue
+      var codec: MediaCodec? = null
       try {
-        WMLog.d("Trying encoder ${ci.name} for $mime")
-        return MediaCodec.createByCodecName(ci.name)
+        codec = MediaCodec.createByCodecName(candidate.name)
+        codec.configure(format, surface, null, if (encoder) MediaCodec.CONFIGURE_FLAG_ENCODE else 0)
+        return codec
       } catch (t: Throwable) {
-        WMLog.w("Encoder ${ci.name} failed to create: ${t.message}")
+        lastError = t
+        WMLog.w("Codec ${candidate.name} failed to configure: ${t.message}")
+        try { codec?.release() } catch (_: Throwable) {}
       }
     }
-    return null
+    throw IllegalStateException("No ${if (encoder) "encoder" else "decoder"} accepts $mime format=$format", lastError)
   }
 
   private fun chooseEncodeSize(w: Int, h: Int, maxLongSide: Int?): Pair<Int, Int> {
@@ -791,8 +815,7 @@ internal class VideoWatermarkProcessor(private val appContext: Context) {
     return max(1_000_000L, last)
   }
 
-  private fun copyAudioAsync(audioExtractor: MediaExtractor, muxer: MediaMuxer, trackIndex: Int) {
-    Thread {
+  private fun copyAudio(audioExtractor: MediaExtractor, muxer: MediaMuxer, trackIndex: Int) {
       val buf = ByteBuffer.allocate(262144)
       val info = MediaCodec.BufferInfo()
       while (true) {
@@ -802,12 +825,8 @@ internal class VideoWatermarkProcessor(private val appContext: Context) {
         info.size = size
         info.presentationTimeUs = max(0, audioExtractor.sampleTime)
         info.flags = if (audioExtractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-        try {
-          muxer.writeSampleData(trackIndex, buf, info)
-        } catch (_: Throwable) { /* ignore */ }
+        muxer.writeSampleData(trackIndex, buf, info)
         audioExtractor.advance()
       }
-      audioExtractor.release()
-    }.start()
   }
 }

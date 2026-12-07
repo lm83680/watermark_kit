@@ -2,17 +2,27 @@ package com.tttocklll.watermark_kit.video
 
 import android.graphics.SurfaceTexture
 import android.opengl.*
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.SystemClock
 import android.view.Surface
 import kotlin.math.cos
 import kotlin.math.sin
 
 internal class GlRenderer {
+  private companion object {
+    const val EGL_RECORDABLE_ANDROID = 0x3142
+  }
   private var display: EGLDisplay? = null
   private var context: EGLContext? = null
+  private var config: EGLConfig? = null
   private var encoderSurface: EGLSurface? = null
   private var oesTexId: Int = -1
   private var surfaceTexture: SurfaceTexture? = null
   private var surface: Surface? = null
+  private val frameSync = Object()
+  private var frameAvailable = false
+  private var frameThread: HandlerThread? = null
 
   private lateinit var progOes: ShaderPrograms.Program
   private lateinit var prog2d: ShaderPrograms.Program
@@ -24,27 +34,38 @@ internal class GlRenderer {
   fun init() {
     display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
     val version = IntArray(2)
-    EGL14.eglInitialize(display, version, 0, version, 1)
+    checkEgl(EGL14.eglInitialize(display, version, 0, version, 1), "eglInitialize")
 
     val attribList = intArrayOf(
       EGL14.EGL_RED_SIZE, 8,
       EGL14.EGL_GREEN_SIZE, 8,
       EGL14.EGL_BLUE_SIZE, 8,
+      EGL14.EGL_ALPHA_SIZE, 8,
+      EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
       EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+      EGL_RECORDABLE_ANDROID, 1,
       EGL14.EGL_NONE
     )
     val configs = arrayOfNulls<EGLConfig>(1)
     val num = IntArray(1)
-    EGL14.eglChooseConfig(display, attribList, 0, configs, 0, configs.size, num, 0)
+    checkEgl(EGL14.eglChooseConfig(display, attribList, 0, configs, 0, configs.size, num, 0), "eglChooseConfig")
+    check(num[0] > 0) { "No recordable EGL config" }
+    config = configs[0]!!
 
     val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
-    context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
+    context = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
+    checkEgl(context != EGL14.EGL_NO_CONTEXT, "eglCreateContext")
     makeNothingCurrent()
   }
 
   fun getDecoderSurface(): Surface = surface!!
 
   fun release() {
+    surfaceTexture?.setOnFrameAvailableListener(null)
+    frameThread?.quitSafely()
+    frameThread?.join()
+    frameThread = null
+    synchronized(frameSync) { frameAvailable = false }
     surface?.release(); surface = null
     surfaceTexture?.release(); surfaceTexture = null
     if (oesTexId != -1) {
@@ -57,6 +78,7 @@ internal class GlRenderer {
       encoderSurface = null
     }
     if (context != null) {
+      makeNothingCurrent()
       EGL14.eglDestroyContext(display, context)
       context = null
     }
@@ -64,21 +86,15 @@ internal class GlRenderer {
       EGL14.eglTerminate(display)
       display = null
     }
+    config = null
+    yuvTexIds = null
   }
 
   fun setEncoderSurface(inputSurface: Surface) {
-    val cfgAttribs = intArrayOf(
-      EGL14.EGL_RED_SIZE, 8,
-      EGL14.EGL_GREEN_SIZE, 8,
-      EGL14.EGL_BLUE_SIZE, 8,
-      EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-      EGL14.EGL_NONE
-    )
-    val configs = arrayOfNulls<EGLConfig>(1)
-    val num = IntArray(1)
-    EGL14.eglChooseConfig(display, cfgAttribs, 0, configs, 0, 1, num, 0)
+    check(encoderSurface == null) { "Encoder surface already attached" }
     val attrs = intArrayOf(EGL14.EGL_NONE)
-    encoderSurface = EGL14.eglCreateWindowSurface(display, configs[0], inputSurface, attrs, 0)
+    encoderSurface = EGL14.eglCreateWindowSurface(display, config, inputSurface, attrs, 0)
+    checkEgl(encoderSurface != EGL14.EGL_NO_SURFACE, "eglCreateWindowSurface")
     // Make current and lazily build programs and external texture
     makeCurrent()
     progOes = ShaderPrograms.buildExternalOes()
@@ -86,6 +102,14 @@ internal class GlRenderer {
     progYuv = ShaderPrograms.buildYuv()
     oesTexId = genExternalTexture()
     surfaceTexture = SurfaceTexture(oesTexId)
+    // The processing thread waits for frames, so callbacks need a separate looper.
+    frameThread = HandlerThread("wm.frames").apply { start() }
+    surfaceTexture!!.setOnFrameAvailableListener({
+      synchronized(frameSync) {
+        frameAvailable = true
+        frameSync.notifyAll()
+      }
+    }, Handler(frameThread!!.looper))
     surfaceTexture!!.setDefaultBufferSize(16, 16)
     surface = Surface(surfaceTexture)
   }
@@ -95,7 +119,7 @@ internal class GlRenderer {
   }
 
   fun makeCurrent() {
-    EGL14.eglMakeCurrent(display, encoderSurface, encoderSurface, context)
+    checkEgl(EGL14.eglMakeCurrent(display, encoderSurface, encoderSurface, context), "eglMakeCurrent")
   }
 
   fun makeNothingCurrent() {
@@ -103,6 +127,15 @@ internal class GlRenderer {
   }
 
   fun updateDecoderTexImage(): FloatArray {
+    val deadline = SystemClock.elapsedRealtime() + 5_000
+    synchronized(frameSync) {
+      while (!frameAvailable) {
+        val remaining = deadline - SystemClock.elapsedRealtime()
+        check(remaining > 0) { "Timed out waiting for decoded Surface frame" }
+        frameSync.wait(remaining)
+      }
+      frameAvailable = false
+    }
     val st = FloatArray(16)
     surfaceTexture!!.updateTexImage()
     surfaceTexture!!.getTransformMatrix(st)
@@ -110,11 +143,15 @@ internal class GlRenderer {
   }
 
   fun setPresentationTime(nano: Long) {
-    EGLExt.eglPresentationTimeANDROID(display, encoderSurface, nano)
+    checkEgl(EGLExt.eglPresentationTimeANDROID(display, encoderSurface, nano), "eglPresentationTimeANDROID")
   }
 
   fun swapBuffers() {
-    EGL14.eglSwapBuffers(display, encoderSurface)
+    checkEgl(EGL14.eglSwapBuffers(display, encoderSurface), "eglSwapBuffers")
+  }
+
+  private fun checkEgl(success: Boolean, operation: String) {
+    check(success) { "$operation failed: EGL error 0x${EGL14.eglGetError().toString(16)}" }
   }
 
   fun drawVideoFrame(stMatrix: FloatArray, rotationDeg: Int, viewW: Int, viewH: Int) {
